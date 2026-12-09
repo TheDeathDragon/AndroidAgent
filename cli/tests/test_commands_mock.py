@@ -29,6 +29,27 @@ MOCK_HIERARCHY_XML = """<?xml version="1.0" encoding="UTF-8"?>
 </hierarchy>
 """
 
+MOCK_WINDOWS_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0" width="1080" height="2400" windows="3">
+  <window index="0" id="12" type="system" layer="3" title="Status bar" package="com.android.systemui" active="false" focused="false" bounds="[0,0][1080,96]">
+    <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.android.systemui" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,0][1080,96]">
+      <node index="0" text="" resource-id="com.android.systemui:id/clock" class="android.widget.TextView" package="com.android.systemui" content-desc="12:30" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[40,20][200,80]" />
+    </node>
+  </window>
+  <window index="1" id="30" type="input_method" layer="2" title="" package="com.android.inputmethod.latin" active="false" focused="false" bounds="[0,1600][1080,2400]">
+    <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.android.inputmethod.latin" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,1600][1080,2400]">
+      <node index="0" text="" resource-id="com.android.inputmethod.latin:id/key_q" class="android.widget.Button" package="com.android.inputmethod.latin" content-desc="q" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,1700][108,1850]" />
+      <node index="1" text="" resource-id="com.android.inputmethod.latin:id/key_enter" class="android.widget.Button" package="com.android.inputmethod.latin" content-desc="Search" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[900,2200][1080,2350]" />
+    </node>
+  </window>
+  <window index="2" id="7" type="application" layer="1" title="Settings" package="com.android.settings" active="true" focused="true" bounds="[0,0][1080,2400]">
+    <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.android.settings" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,0][1080,2400]">
+      <node index="0" text="Search" resource-id="com.android.settings:id/search_bar" class="android.widget.EditText" package="com.android.settings" content-desc="" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[40,200][1040,320]" />
+    </node>
+  </window>
+</hierarchy>
+"""
+
 MOCK_PACKAGES = [
     {
         "packageName": "com.example.userapp",
@@ -114,6 +135,10 @@ class _MockAgentServer(http.server.ThreadingHTTPServer):
         self.requests: list[tuple[str, str, Any]] = []
         self.connection_count = 0
         self.hierarchy_xml = MOCK_HIERARCHY_XML
+        self.windows_xml = MOCK_WINDOWS_XML
+        # False imitates an agent older than the hierarchy-windows feature: it ignores
+        # windows=true and answers with the active window.
+        self.windows_supported = True
         self.stopped = False
         self.screenshot_cache_hit = False
         self.info_extra: dict[str, Any] = {}
@@ -164,7 +189,9 @@ class _MockAgentHandler(http.server.BaseHTTPRequestHandler):
             }
             self._send(200, json.dumps(data).encode("utf-8"), "application/json")
         elif parsed.path == "/hierarchy":
-            self._send(200, self.server.hierarchy_xml.encode("utf-8"), "application/xml")
+            all_windows = query.get("windows") == "true" and self.server.windows_supported
+            xml = self.server.windows_xml if all_windows else self.server.hierarchy_xml
+            self._send(200, xml.encode("utf-8"), "application/xml")
         elif parsed.path == "/screenshot":
             fmt = query.get("format", "png")
             scale = float(query.get("scale", "1.0"))
@@ -319,6 +346,164 @@ class TestCommandsMock(unittest.TestCase):
         code_full, out_full, _ = self._run(["ui", "--xml", "--full"])
         self.assertEqual(code_full, 0)
         self.assertNotIn("truncated", out_full)
+
+    def test_ui_default_reads_only_the_active_window(self) -> None:
+        code, out, _ = self._run(["ui"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.srv.requests[-1], ("GET", "/hierarchy", {"compressed": "true"}))
+        self.assertNotIn("windows", out)
+
+    def test_ui_window_all_lists_windows_and_win_column(self) -> None:
+        code, out, err = self._run(["ui", "--window", "all"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(self.srv.requests[-1][2], {"compressed": "true", "windows": "true"})
+        self.assertIn("windows[3]{win,type,title,pkg,layer,active,nodes}:", out)
+        self.assertIn("0,system,Status bar,com.android.systemui,3,false,2", out)
+        self.assertIn('1,ime,"-",com.android.inputmethod.latin,2,false,3', out)
+        self.assertIn("2,app,Settings,com.android.settings,1,true,2", out)
+        self.assertIn("nodes[4]{i,win,label,res_id,cx,cy,act}:", out)
+        self.assertIn("4 of 4 interactive (7 total)", out)
+
+        # Follow-up commands keep the window the user asked for.
+        code_l, out_l, _ = self._run(["ui", "--window", "all", "--limit", "1"])
+        self.assertEqual(code_l, 0)
+        self.assertIn("ui --window all --full`", out_l)
+
+        # --fields still wins over the default column set.
+        code_f, out_f, _ = self._run(["ui", "--window", "all", "--fields", "i,label"])
+        self.assertEqual(code_f, 0)
+        self.assertIn("nodes[4]{i,label}:", out_f)
+
+    def test_ui_window_type_filter_and_absent_window(self) -> None:
+        code, out, _ = self._run(["ui", "--window", "ime"])
+        self.assertEqual(code, 0)
+        self.assertIn("windows[1]{win,type,title,pkg,layer,active,nodes}:", out)
+        self.assertIn("nodes[2]{i,win,label,res_id,cx,cy,act}:", out)
+        self.assertIn("key_enter", out)
+        self.assertNotIn("search_bar", out)
+
+        # No overlay window on screen: say so instead of an empty table.
+        code_none, out_none, _ = self._run(["ui", "--window", "overlay"])
+        self.assertEqual(code_none, 0)
+        self.assertIn("0 windows of type 'overlay' on screen", out_none)
+        self.assertIn("0 UI elements found", out_none)
+
+        code_xml, out_xml, _ = self._run(["ui", "--window", "all", "--xml", "--full"])
+        self.assertEqual(code_xml, 0)
+        self.assertIn("input_method", out_xml)
+
+    def test_window_all_with_no_windows_on_screen(self) -> None:
+        self.srv.windows_xml = '<hierarchy rotation="0" width="1080" height="2400" windows="0"/>'
+        code, out, _ = self._run(["ui", "--window", "all"])
+        self.assertEqual(code, 0)
+        self.assertIn("windows: 0 windows on screen", out)
+        self.assertNotIn("of type", out)
+
+    def test_device_without_a_window_list(self) -> None:
+        # The agent's fallback: the active window alone, typed "active".
+        body = MOCK_HIERARCHY_XML.split('<hierarchy rotation="0">', 1)[1].rsplit("</hierarchy>", 1)[0]
+        self.srv.windows_xml = (
+            '<hierarchy rotation="0" width="1080" height="2400" windows="1">'
+            '<window index="0" id="-1" type="active" layer="0" title="" package="com.android.settings"'
+            ' active="true" focused="true" bounds="[0,0][1080,2400]">' + body + "</window></hierarchy>"
+        )
+        code, out, _ = self._run(["ui", "--window", "all"])
+        self.assertEqual(code, 0)
+        self.assertIn("0,active,", out)
+        self.assertIn("nodes[3]{i,win,label,res_id,cx,cy,act}:", out)
+
+        # Its type is unknown, so it is neither shown as an app window nor silently dropped.
+        for args in (["ui", "--window", "app"], ["tap", "--text", "Wi-Fi", "--window", "ime"], ["wait", "--text", "Wi-Fi", "--gone", "--window", "system", "--timeout", "1"]):
+            before = len(self.srv.requests)
+            code_f, out_f, _ = self._run(args)
+            self.assertEqual(code_f, 1, args)
+            self.assertIn("does not report its window list", out_f)
+            self.assertEqual([m for m, _, _ in self.srv.requests[before:]], ["GET"])
+
+    def test_window_option_rejects_unknown_value(self) -> None:
+        code, out, _ = self._run(["ui", "--window", "keyboard"])
+        self.assertEqual(code, 2)
+        self.assertIn("--window", out)
+
+    def test_window_option_on_an_agent_without_the_feature(self) -> None:
+        self.srv.windows_supported = False
+        for args in (
+            ["ui", "--window", "all"],
+            ["ui", "--window", "ime", "--xml"],
+            ["tap", "--text", "Wi-Fi", "--window", "all"],
+            ["type", "x", "--text", "Wi-Fi", "--window", "app"],
+            # Without the check this would report "gone": the keyboard is never in the active window.
+            ["wait", "--id", "key_enter", "--gone", "--window", "ime", "--timeout", "1"],
+        ):
+            before = len(self.srv.requests)
+            code, out, _ = self._run(args)
+            self.assertEqual(code, 1, args)
+            self.assertIn("does not support --window", out)
+            self.assertIn("start --restart", out)
+            # Nothing is tapped on the strength of an active-window answer.
+            self.assertEqual([m for m, _, _ in self.srv.requests[before:]], ["GET"])
+
+    def test_tap_and_type_selectors_reach_other_windows(self) -> None:
+        # The keyboard's key is not in the active window.
+        code_miss, out_miss, _ = self._run(["tap", "--id", "key_q"])
+        self.assertEqual(code_miss, 1)
+        self.assertIn("no UI element matched", out_miss)
+        self.assertIn("retry with `--window all`", out_miss)
+        # A miss inside a chosen window points back at that window, not at the default view.
+        code_miss_w, out_miss_w, _ = self._run(["tap", "--id", "nope", "--window", "ime"])
+        self.assertEqual(code_miss_w, 1)
+        self.assertIn("ui --window ime`", out_miss_w)
+        self.assertNotIn("retry with", out_miss_w)
+
+        code, out, err = self._run(["tap", "--id", "key_q", "--window", "ime"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("x: 54", out)
+        self.assertIn("y: 1775", out)
+        self.assertIn("window: ime", out)
+
+        # Across all windows "Search" is ambiguous; candidates name their window.
+        code_amb, out_amb, _ = self._run(["tap", "--text", "Search", "--window", "all"])
+        self.assertEqual(code_amb, 1)
+        self.assertIn("candidates[2]{index,window,label,res_id,cx,cy}:", out_amb)
+        self.assertIn("0,ime,Search,key_enter,990,2275", out_amb)
+        self.assertIn("1,app,Search,search_bar,540,260", out_amb)
+        before = len(self.srv.requests)
+        code_tamb, out_tamb, _ = self._run(["type", "wifi", "--text", "Search", "--window", "all"])
+        self.assertEqual(code_tamb, 1)
+        self.assertIn("candidates[2]{index,window,label,res_id,cx,cy}:", out_tamb)
+        # An ambiguous target is neither tapped nor typed into.
+        self.assertEqual([m for m, _, _ in self.srv.requests[before:]], ["GET"])
+
+        code_app, out_app, _ = self._run(["type", "wifi", "--text", "Search", "--window", "app"])
+        self.assertEqual(code_app, 0)
+        self.assertIn("x: 540", out_app)
+        self.assertIn("y: 260", out_app)
+
+        # --window means nothing without a selector.
+        code_xy, out_xy, _ = self._run(["tap", "100", "200", "--window", "all"])
+        self.assertEqual(code_xy, 2)
+        self.assertIn("--window", out_xy)
+        code_ty, out_ty, _ = self._run(["type", "hello", "--window", "all"])
+        self.assertEqual(code_ty, 2)
+        self.assertIn("--window", out_ty)
+
+    def test_wait_polls_the_requested_windows(self) -> None:
+        code, out, _ = self._run(["wait", "--id", "key_enter", "--window", "ime", "--timeout", "1"])
+        self.assertEqual(code, 0)
+        self.assertIn("status: matched", out)
+        self.assertIn("nodes[1]{i,win,label,res_id,cx,cy,act}:", out)
+        self.assertEqual(self.srv.requests[-1][2], {"compressed": "true", "windows": "true"})
+
+        # The keyboard is up, so it never disappears from the ime window...
+        code_stay, out_stay, _ = self._run(["wait", "--id", "key_enter", "--window", "ime", "--gone", "--timeout", "0.2", "--interval", "50"])
+        self.assertEqual(code_stay, 1)
+        self.assertIn("timed out", out_stay)
+        # ...and the active window never had it.
+        code_gone, out_gone, _ = self._run(["wait", "--id", "key_enter", "--gone", "--timeout", "1"])
+        self.assertEqual(code_gone, 0)
+        self.assertIn("status: gone", out_gone)
 
     def test_tap_selector_reuses_keep_alive_and_handles_ambiguity(self) -> None:
         before_conns = self.srv.connection_count

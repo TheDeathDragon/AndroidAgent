@@ -337,7 +337,8 @@ class SimpleHttpServer(
 
     private fun handleHierarchy(params: Map<String, String>): HttpResponse {
         val compressed: Boolean = params["compressed"]?.toBooleanStrictOrNull() ?: true
-        val xml: String = uiHierarchy.dump(compressed)
+        val allWindows: Boolean = params["windows"]?.toBooleanStrictOrNull() ?: false
+        val xml: String = uiHierarchy.dump(compressed, allWindows)
         return HttpResponse.text(HttpStatus.OK, xml, "application/xml; charset=utf-8")
     }
 
@@ -489,7 +490,7 @@ class SimpleHttpServer(
     }
 
     companion object {
-        private val FEATURES: List<String> = listOf("swipe-easing")
+        private val FEATURES: List<String> = listOf("swipe-easing", "hierarchy-windows")
         private const val CORE_WORKERS: Int = 4
         private const val MAX_WORKERS: Int = 32
         private const val WORKER_KEEP_ALIVE_SECONDS: Long = 30L
