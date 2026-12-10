@@ -9,6 +9,9 @@ are `YYMM.NNNN` (year-month + zero-padded `git rev-list --count HEAD`).
 - `/hierarchy?windows=true` dumps every interactive window (app, keyboard, status and navigation bars, notification shade, system dialogs, overlays), top-most first, each tree inside a `<window>` element with its type, layer, title, package and bounds. The default response is unchanged. `/info` `features` gains `hierarchy-windows`.
 - CLI: `--window active|all|app|ime|system|overlay` on `ui`, `tap`, `type` and `wait` (default `active`). `ui` prints a `windows` table and a `win` column; ambiguous `tap` / `type` candidates name their window; an agent without the feature is reported instead of being read as "all windows".
 
+### Fixed
+- CLI: stdout and stderr are UTF-8 whatever the pipe's encoding; on a Windows ANSI code page, device text such as the U+2011 in "Wi‑Fi" failed the command or reached the reader as mojibake.
+
 ## [2611.0025] - 2026-11-21
 
 ### Added
