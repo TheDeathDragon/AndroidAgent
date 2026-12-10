@@ -82,8 +82,14 @@ KEY_ALIASES: dict[str, int] = {
 }
 
 UI_DEFAULT_FIELDS: tuple[str, ...] = ("i", "label", "res_id", "cx", "cy", "act")
+# Default columns once more than the active window is listed: `win` is the row's window.
+UI_WINDOW_FIELDS: tuple[str, ...] = ("i", "win", "label", "res_id", "cx", "cy", "act")
+# `active` is the single active window (one cheap dump, the default). Every other value dumps
+# all interactive windows and keeps the named type; `all` keeps them all.
+UI_WINDOW_CHOICES: tuple[str, ...] = ("active", "all", "app", "ime", "system", "overlay")
 UI_ALL_FIELDS: tuple[str, ...] = (
     "i",
+    "win",
     "label",
     "text",
     "desc",
@@ -269,9 +275,10 @@ COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec(
         name="ui",
         aliases=("hierarchy",),
-        summary="Inspect active window UI hierarchy as compact TOON table or raw XML",
-        usage="android-agent ui [--query STR] [--text STR] [--id STR] [--clickable] [--scrollable] [--all] [--uncompressed] [--fields CSV] [--limit 50] [--full] [--xml]",
+        summary="Inspect the UI hierarchy of the active window, or of every window on screen, as compact TOON table or raw XML",
+        usage="android-agent ui [--window active|all|app|ime|system|overlay] [--query STR] [--text STR] [--id STR] [--clickable] [--scrollable] [--all] [--uncompressed] [--fields CSV] [--limit 50] [--full] [--xml]",
         flags=(
+            FlagSpec("window", "--window", kind="str", default="active", value_name="WHICH", description="Windows to list: active (default, one window), all, or one type: app, ime (keyboard), system (status/navigation bar, notification shade, system dialogs), overlay", choices=UI_WINDOW_CHOICES),
             FlagSpec("query", "--query", kind="str", default=None, value_name="STR", description="Case-insensitive match across label, text, desc, and res_id"),
             FlagSpec("text", "--text", kind="str", default=None, value_name="STR", description="Case-insensitive match on text, content-desc, or hoisted label"),
             FlagSpec("id", "--id", kind="str", default=None, value_name="STR", description="Case-insensitive match on resource-id"),
@@ -282,12 +289,14 @@ COMMANDS: tuple[CommandSpec, ...] = (
             FlagSpec("fields", "--fields", kind="str", default=None, value_name="CSV", description="Comma-separated columns to output"),
             FlagSpec("limit", "--limit", kind="int", default=50, value_name="N", description="Maximum rows to show (default: 50)", min_val=1),
             FlagSpec("full", "--full", kind="bool", default=False, description="Disable row limit or XML truncation"),
-            FlagSpec("xml", "--xml", kind="bool", default=False, description="Return raw XML (truncated at 2000 chars unless --full)"),
+            FlagSpec("xml", "--xml", kind="bool", default=False, description="Return raw XML (truncated at 2000 chars unless --full); with a --window other than active it is the unfiltered all-windows XML"),
         ),
         examples=(
             "android-agent ui",
             "android-agent ui --query Wi-Fi",
             "android-agent ui --clickable --fields i,label,cx,cy",
+            "android-agent ui --window all",
+            "android-agent ui --window ime",
             "android-agent ui --xml --full",
         ),
         min_args=0,
@@ -296,7 +305,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec(
         name="tap",
         summary="Tap screen coordinates or find and tap a UI element in one command",
-        usage="android-agent tap (<x> <y> | --text STR | --id STR | --query STR) [--exact] [--index N] [--duration 0] [--no-sync]",
+        usage="android-agent tap (<x> <y> | --text STR | --id STR | --query STR) [--window active|all|app|ime|system|overlay] [--exact] [--index N] [--duration 0] [--no-sync]",
         positionals=(
             PosSpec("x", required=False, description="X coordinate in native pixels"),
             PosSpec("y", required=False, description="Y coordinate in native pixels"),
@@ -305,6 +314,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
             FlagSpec("text", "--text", kind="str", default=None, value_name="STR", description="Find element by text, content-desc, or hoisted label"),
             FlagSpec("id", "--id", kind="str", default=None, value_name="STR", description="Find element by resource-id"),
             FlagSpec("query", "--query", kind="str", default=None, value_name="STR", description="Find element by label, text, desc, or resource-id"),
+            FlagSpec("window", "--window", kind="str", default="active", value_name="WHICH", description="Windows the selector searches: active (default), all, app, ime, system, overlay", choices=UI_WINDOW_CHOICES),
             FlagSpec("exact", "--exact", kind="bool", default=False, description="Require exact case-insensitive match for selector"),
             FlagSpec("index", "--index", kind="int", default=None, value_name="N", description="Disambiguate multi-match selector by 0-based index", min_val=0),
             FlagSpec("duration", "--duration", kind="int", default=0, value_name="MS", description="Hold duration in ms for long-press (0..30000, default: 0)", min_val=0, max_val=30000),
@@ -318,6 +328,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
             "android-agent tap 540 1200 --no-sync",
             "android-agent tap --text Settings",
             "android-agent tap --id search_bar --duration 600",
+            "android-agent tap --text \"Clear all\" --window system",
         ),
         min_args=0,
         max_args=2,
@@ -379,7 +390,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         name="type",
         aliases=("text", "input-text"),
         summary="Type or set text in the focused input or a matched UI element",
-        usage="android-agent type [<text>] [--text STR | --id STR | --query STR] [--exact] [--index N] [--clear] [--submit] [--no-sync]",
+        usage="android-agent type [<text>] [--text STR | --id STR | --query STR] [--window active|all|app|ime|system|overlay] [--exact] [--index N] [--clear] [--submit] [--no-sync]",
         positionals=(
             PosSpec("text", required=False, description="Text to type or set (required unless --clear is set)"),
         ),
@@ -387,6 +398,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
             FlagSpec("text", "--text", kind="str", default=None, value_name="STR", description="Tap matching element by text, content-desc, or hoisted label before typing"),
             FlagSpec("id", "--id", kind="str", default=None, value_name="STR", description="Tap matching element by resource-id before typing"),
             FlagSpec("query", "--query", kind="str", default=None, value_name="STR", description="Tap matching element by label, text, desc, or resource-id before typing"),
+            FlagSpec("window", "--window", kind="str", default="active", value_name="WHICH", description="Windows the target selector searches: active (default), all, app, ime, system, overlay", choices=UI_WINDOW_CHOICES),
             FlagSpec("exact", "--exact", kind="bool", default=False, description="Require exact case-insensitive match for target selector"),
             FlagSpec("index", "--index", kind="int", default=None, value_name="N", description="Disambiguate multi-match target selector by 0-based index", min_val=0),
             FlagSpec("clear", "--clear", kind="bool", default=False, description="Replace/clear existing field text before typing"),
@@ -405,11 +417,12 @@ COMMANDS: tuple[CommandSpec, ...] = (
         name="wait",
         aliases=("wait-for",),
         summary="Poll UI hierarchy over Keep-Alive until a matching element appears or disappears",
-        usage="android-agent wait (--text STR | --id STR | --query STR) [--exact] [--gone] [--all] [--timeout 10] [--interval 250]",
+        usage="android-agent wait (--text STR | --id STR | --query STR) [--window active|all|app|ime|system|overlay] [--exact] [--gone] [--all] [--timeout 10] [--interval 250]",
         flags=(
             FlagSpec("text", "--text", kind="str", default=None, value_name="STR", description="Match element by text, content-desc, or hoisted label"),
             FlagSpec("id", "--id", kind="str", default=None, value_name="STR", description="Match element by resource-id"),
             FlagSpec("query", "--query", kind="str", default=None, value_name="STR", description="Match element by label, text, desc, or resource-id"),
+            FlagSpec("window", "--window", kind="str", default="active", value_name="WHICH", description="Windows polled for the selector: active (default), all, app, ime, system, overlay", choices=UI_WINDOW_CHOICES),
             FlagSpec("exact", "--exact", kind="bool", default=False, description="Require exact case-insensitive match"),
             FlagSpec("gone", "--gone", kind="bool", default=False, description="Wait until no matching element remains visible"),
             FlagSpec("all", "--all", kind="bool", default=False, description="Include non-interactive nodes when matching"),
@@ -420,6 +433,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
             "android-agent wait --text \"Wi-Fi\"",
             "android-agent wait --id loading_spinner --gone --timeout 15",
             "android-agent wait --query \"Search\" --all --interval 200",
+            "android-agent wait --text \"Allow\" --window all",
         ),
         min_args=0,
         max_args=0,
@@ -748,6 +762,7 @@ def render_skill_md() -> str:
         "- `tap` and `type` accept `--text/--id/--query` to find and tap a UI element over one Keep-Alive connection, walking up to clickable ancestors and returning an inline candidate table on ambiguous matches.",
         "- `wait` polls `/hierarchy` over a single Keep-Alive connection until a selector appears (or disappears with `--gone`), avoiding multi-turn shell polling loops.",
         "- `ui` defaults to interactive nodes with container label hoisting; pass `--all` for every node or `--xml` for raw hierarchy XML.",
+        "- `ui`, `tap`, `type`, and `wait` read only the active window by default. `--window all` (or `app`, `ime`, `system`, `overlay`) reads every window on screen: the keyboard, status and navigation bars, the notification shade, permission and system dialogs, split-screen apps. `ui` then prints a `windows` table, top-most first, and a `win` column on each node. A node in a lower window can sit under a window above it; a tap at its coordinates lands on the upper window.",
         "- Run `android-agent setup` to install ambient `SessionStart` hooks for Claude Code, Codex, and OpenCode.",
     ])
     return "\n".join(lines) + "\n"

@@ -27,10 +27,19 @@ from .spec import (
     TOOL_NAME,
     UI_ALL_FIELDS,
     UI_DEFAULT_FIELDS,
+    UI_WINDOW_FIELDS,
     render_skill_md,
 )
 from .toon import truncate_text
-from .ui_parser import UiNode, filter_ui_nodes, node_matches, parse_hierarchy_xml, resolve_tap_targets
+from .ui_parser import (
+    FALLBACK_WINDOW_TYPE,
+    UiNode,
+    UiSnapshot,
+    filter_ui_nodes,
+    node_matches,
+    parse_hierarchy_xml,
+    resolve_tap_targets,
+)
 
 _KEYCODE_NAME_RE = re.compile(r"KEYCODE_[A-Z0-9_]+")
 _XML_TRUNCATE_LIMIT = 2000
@@ -460,27 +469,74 @@ def handle_screen(inv: ParsedInvocation) -> dict[str, Any]:
     return payload
 
 
+def _parse_snapshot(xml_text: str, window: str, prefix: str) -> UiSnapshot:
+    """Parse a /hierarchy response fetched for `--window <window>`."""
+    if window == "active":
+        return parse_hierarchy_xml(xml_text)
+    snapshot = parse_hierarchy_xml(xml_text, window_type=None if window == "all" else window)
+    if not snapshot.multi_window:
+        # An agent older than the `hierarchy-windows` feature ignores windows=true and answers
+        # with the active window only; passing that off as "all windows" would hide the rest.
+        raise RuntimeAxiError(
+            f"the agent on the device does not support --window {window} (it only returns the active window)",
+            help_hints=[
+                f"Run `{prefix} start --restart` to push the current agent JAR",
+                f"Or drop `--window {window}` to use the active window",
+            ],
+        )
+    if window != "all" and any(w.type == FALLBACK_WINDOW_TYPE for w in snapshot.windows):
+        # The device handed the agent no window list, so the agent reported the active window
+        # alone, with no type. Showing it as a match for `--window ime` would be a guess.
+        raise RuntimeAxiError(
+            f"this device does not report its window list, so --window {window} cannot pick windows by type",
+            help_hints=[f"Use `--window all` or drop `--window {window}`; both read the active window here"],
+        )
+    return snapshot
+
+
+def _window_flag(window: str) -> str:
+    """The `--window` part of a suggested follow-up command."""
+    return "" if window == "active" else f" --window {window}"
+
+
+def _no_match_hints(prefix: str, window: str) -> list[str]:
+    hints = [f"Run `{prefix} ui{_window_flag(window)}` to inspect visible interactive elements"]
+    if window == "active":
+        hints.append("Only the active window was searched; the keyboard, system bars and dialogs are other windows: retry with `--window all`")
+    return hints
+
+
+def _fetch_snapshot(client: AgentClient, window: str, prefix: str, compressed: bool = True) -> UiSnapshot:
+    xml_text = client.get_hierarchy(compressed=compressed, windows=window != "active")
+    return _parse_snapshot(xml_text, window, prefix)
+
+
 def handle_ui(inv: ParsedInvocation) -> dict[str, Any]:
     prefix = _cli_prefix(inv.globals)
-    fields = _parse_fields(inv.flags["fields"], UI_DEFAULT_FIELDS, UI_ALL_FIELDS)
+    window: str = inv.flags["window"]
+    multi = window != "active"
+    fields = _parse_fields(inv.flags["fields"], UI_WINDOW_FIELDS if multi else UI_DEFAULT_FIELDS, UI_ALL_FIELDS)
     compressed = not inv.flags["uncompressed"]
     as_xml: bool = inv.flags["xml"]
     full: bool = inv.flags["full"]
     limit: int = inv.flags["limit"]
 
     with _make_client(inv.globals, timeout=15.0) as client:
-        xml_text = client.get_hierarchy(compressed=compressed)
+        xml_text = client.get_hierarchy(compressed=compressed, windows=multi)
 
     if as_xml:
+        if multi:
+            _parse_snapshot(xml_text, window, prefix)
         if full:
             return {"xml": xml_text, "chars": len(xml_text)}
         preview, was_truncated, total = truncate_text(xml_text, _XML_TRUNCATE_LIMIT)
         payload: dict[str, Any] = {"xml": preview, "chars": total}
         if was_truncated:
-            payload["help"] = f"Run `{prefix} ui --xml --full` to see complete XML ({total} chars)"
+            payload["help"] = f"Run `{prefix} ui{_window_flag(window)} --xml --full` to see complete XML ({total} chars)"
         return payload
 
-    snapshot = parse_hierarchy_xml(xml_text)
+    snapshot = _parse_snapshot(xml_text, window, prefix)
+    window_rows = [w.to_row() for w in snapshot.windows]
     total_nodes = len(snapshot.nodes)
     interactive_count = len(snapshot.interactive_nodes())
 
@@ -507,10 +563,15 @@ def handle_ui(inv: ParsedInvocation) -> dict[str, Any]:
         if inv.flags["scrollable"]:
             filter_parts.append("scrollable")
         ctx = f" matching {', '.join(filter_parts)}" if filter_parts else ""
-        return {
-            "nodes": f"0 UI elements found{ctx} ({interactive_count} interactive, {total_nodes} total)",
-            "help": f"Run `{prefix} ui --all` or `{prefix} screen` to inspect the current screen",
-        }
+        empty: dict[str, Any] = {}
+        if multi:
+            # The window list is the answer to "is the keyboard / a dialog up?", so it is
+            # shown even when no node matched.
+            none_msg = "0 windows on screen" if window == "all" else f"0 windows of type '{window}' on screen"
+            empty["windows"] = window_rows or none_msg
+        empty["nodes"] = f"0 UI elements found{ctx} ({interactive_count} interactive, {total_nodes} total)"
+        empty["help"] = f"Run `{prefix} ui{_window_flag(window)} --all` or `{prefix} screen` to inspect the current screen"
+        return empty
 
     shown = matched if full else matched[:limit]
     truncated = len(shown) < len(matched)
@@ -521,11 +582,13 @@ def handle_ui(inv: ParsedInvocation) -> dict[str, Any]:
         "count": f"{len(shown)} of {len(matched)} matched ({interactive_count} interactive, {total_nodes} total)"
         if any(inv.flags[k] for k in ("query", "text", "id", "clickable", "scrollable", "all"))
         else f"{len(shown)} of {interactive_count} interactive ({total_nodes} total)",
-        "nodes": rows,
     }
+    if multi:
+        result["windows"] = window_rows
+    result["nodes"] = rows
     hints: list[str] = []
     if truncated:
-        hints.append(f"Run `{prefix} ui --full` to list all {len(matched)} matching elements")
+        hints.append(f"Run `{prefix} ui{_window_flag(window)} --full` to list all {len(matched)} matching elements")
     hints.append(f"Run `{prefix} tap <cx> <cy>` or `{prefix} tap --text \"<label>\"` to tap an element")
     result["help"] = hints
     return result
@@ -551,6 +614,7 @@ def handle_tap(inv: ParsedInvocation) -> dict[str, Any]:
     index: int | None = inv.flags["index"]
     duration: int = inv.flags["duration"]
     sync: bool = not inv.flags["no_sync"]
+    window: str = inv.flags["window"]
 
     has_selector = any(v is not None for v in (text_sel, id_sel, query_sel))
     if pos and has_selector:
@@ -574,9 +638,9 @@ def handle_tap(inv: ParsedInvocation) -> dict[str, Any]:
         )
 
     if pos:
-        if exact or index is not None:
+        if exact or index is not None or window != "active":
             raise UsageError(
-                "--exact and --index are only valid with --text/--id/--query",
+                "--exact, --index and --window are only valid with --text/--id/--query",
                 help_hints=[f"Use `{prefix} tap <x> <y>` without selector flags"],
             )
         x = _parse_finite_float(pos[0], "x")
@@ -594,8 +658,7 @@ def handle_tap(inv: ParsedInvocation) -> dict[str, Any]:
         return payload_xy
 
     with _make_client(inv.globals, timeout=_gesture_timeout(duration)) as client:
-        xml_text = client.get_hierarchy(compressed=True)
-        snapshot = parse_hierarchy_xml(xml_text)
+        snapshot = _fetch_snapshot(client, window, prefix)
         targets = resolve_tap_targets(
             snapshot,
             query=query_sel,
@@ -607,10 +670,10 @@ def handle_tap(inv: ParsedInvocation) -> dict[str, Any]:
             desc = _selector_desc(text_sel, id_sel, query_sel)
             raise RuntimeAxiError(
                 f"no UI element matched {desc}",
-                help_hints=[f"Run `{prefix} ui` to inspect visible interactive elements"],
+                help_hints=_no_match_hints(prefix, window),
             )
         if len(targets) > 1 and index is None:
-            candidates = [_candidate_row(i, node) for i, node in enumerate(targets)]
+            candidates = [_candidate_row(i, node, snapshot) for i, node in enumerate(targets)]
             desc = _selector_desc(text_sel, id_sel, query_sel)
             raise RuntimeAxiError(
                 f"{len(targets)} UI elements matched {desc}; pass --index <N>",
@@ -619,7 +682,7 @@ def handle_tap(inv: ParsedInvocation) -> dict[str, Any]:
             )
         chosen_idx = 0 if index is None else index
         if chosen_idx < 0 or chosen_idx >= len(targets):
-            candidates = [_candidate_row(i, node) for i, node in enumerate(targets)]
+            candidates = [_candidate_row(i, node, snapshot) for i, node in enumerate(targets)]
             raise RuntimeAxiError(
                 f"--index {chosen_idx} out of range (0..{len(targets) - 1})",
                 details={"candidates": candidates},
@@ -636,6 +699,9 @@ def handle_tap(inv: ParsedInvocation) -> dict[str, Any]:
         "res_id": chosen.res_id or "-",
         "durationMs": duration,
     }
+    win_type = _window_type_of(snapshot, chosen)
+    if win_type is not None:
+        payload_sel["window"] = win_type
     if resp.get("source"):
         payload_sel["source"] = resp["source"]
     return payload_sel
@@ -652,14 +718,31 @@ def _selector_desc(text: str | None, res_id: str | None, query: str | None) -> s
     return " ".join(parts)
 
 
-def _candidate_row(index: int, node: UiNode) -> dict[str, Any]:
-    return {
-        "index": index,
-        "label": node.label or "-",
-        "res_id": node.res_id or "-",
-        "cx": node.cx,
-        "cy": node.cy,
-    }
+def _candidate_row(index: int, node: UiNode, snapshot: UiSnapshot) -> dict[str, Any]:
+    row: dict[str, Any] = {"index": index}
+    # The window's type, not its index: an error shows no windows table to look an index up in.
+    win_type = _window_type_of(snapshot, node)
+    if win_type is not None:
+        row["window"] = win_type
+    row.update(
+        {
+            "label": node.label or "-",
+            "res_id": node.res_id or "-",
+            "cx": node.cx,
+            "cy": node.cy,
+        }
+    )
+    return row
+
+
+def _window_type_of(snapshot: UiSnapshot, node: UiNode) -> str | None:
+    """Type of the window a node came from, or None for an active-window dump."""
+    if node.win is None:
+        return None
+    for win in snapshot.windows:
+        if win.index == node.win:
+            return win.type
+    return None
 
 
 def handle_swipe(inv: ParsedInvocation) -> dict[str, Any]:
@@ -841,6 +924,7 @@ def handle_type(inv: ParsedInvocation) -> dict[str, Any]:
     query_sel: str | None = inv.flags["query"]
     exact: bool = inv.flags["exact"]
     index: int | None = inv.flags["index"]
+    window: str = inv.flags["window"]
 
     text_val = pos[0] if pos else ""
     if not text_val and not clear:
@@ -854,17 +938,16 @@ def handle_type(inv: ParsedInvocation) -> dict[str, Any]:
         raise UsageError("text length exceeds maximum 4096 characters")
 
     has_selector = any(v is not None for v in (text_sel, id_sel, query_sel))
-    if not has_selector and (exact or index is not None):
+    if not has_selector and (exact or index is not None or window != "active"):
         raise UsageError(
-            "--exact and --index are only valid with --text/--id/--query",
+            "--exact, --index and --window are only valid with --text/--id/--query",
             help_hints=[f'Use `{prefix} type "{text_val}" --id <res_id>`'],
         )
 
     tapped_node: UiNode | None = None
     with _make_client(inv.globals) as client:
         if has_selector:
-            xml_text = client.get_hierarchy(compressed=True)
-            snapshot = parse_hierarchy_xml(xml_text)
+            snapshot = _fetch_snapshot(client, window, prefix)
             targets = resolve_tap_targets(
                 snapshot,
                 query=query_sel,
@@ -876,10 +959,10 @@ def handle_type(inv: ParsedInvocation) -> dict[str, Any]:
                 desc = _selector_desc(text_sel, id_sel, query_sel)
                 raise RuntimeAxiError(
                     f"no UI element matched {desc}",
-                    help_hints=[f"Run `{prefix} ui` to inspect visible interactive elements"],
+                    help_hints=_no_match_hints(prefix, window),
                 )
             if len(targets) > 1 and index is None:
-                candidates = [_candidate_row(i, node) for i, node in enumerate(targets)]
+                candidates = [_candidate_row(i, node, snapshot) for i, node in enumerate(targets)]
                 desc = _selector_desc(text_sel, id_sel, query_sel)
                 raise RuntimeAxiError(
                     f"{len(targets)} UI elements matched {desc}; pass --index <N>",
@@ -888,7 +971,7 @@ def handle_type(inv: ParsedInvocation) -> dict[str, Any]:
                 )
             chosen_idx = 0 if index is None else index
             if chosen_idx < 0 or chosen_idx >= len(targets):
-                candidates = [_candidate_row(i, node) for i, node in enumerate(targets)]
+                candidates = [_candidate_row(i, node, snapshot) for i, node in enumerate(targets)]
                 raise RuntimeAxiError(
                     f"--index {chosen_idx} out of range (0..{len(targets) - 1})",
                     details={"candidates": candidates},
@@ -930,6 +1013,8 @@ def handle_wait(inv: ParsedInvocation) -> dict[str, Any]:
     include_all: bool = inv.flags["all"]
     timeout_s: float = inv.flags["timeout"]
     interval_ms: int = inv.flags["interval"]
+    window: str = inv.flags["window"]
+    row_fields = UI_DEFAULT_FIELDS if window == "active" else UI_WINDOW_FIELDS
 
     if not any(v is not None for v in (text_sel, id_sel, query_sel)):
         raise UsageError(
@@ -947,8 +1032,7 @@ def handle_wait(inv: ParsedInvocation) -> dict[str, Any]:
     with _make_client(inv.globals, timeout=max(10.0, timeout_s + 5.0)) as client:
         while True:
             polls += 1
-            xml_text = client.get_hierarchy(compressed=True)
-            snapshot = parse_hierarchy_xml(xml_text)
+            snapshot = _fetch_snapshot(client, window, prefix)
             candidates = snapshot.nodes if include_all else [n for n in snapshot.nodes if n.has_area]
             matched = [
                 n
@@ -967,7 +1051,7 @@ def handle_wait(inv: ParsedInvocation) -> dict[str, Any]:
                     }
             else:
                 if matched:
-                    rows = [node.to_row(idx, UI_DEFAULT_FIELDS) for idx, node in enumerate(matched[:10])]
+                    rows = [node.to_row(idx, row_fields) for idx, node in enumerate(matched[:10])]
                     return {
                         "status": "matched",
                         "selector": desc,
@@ -983,7 +1067,7 @@ def handle_wait(inv: ParsedInvocation) -> dict[str, Any]:
                 raise RuntimeAxiError(
                     f"timed out after {timeout_s:g}s ({polls} polls) waiting for {desc} to {state_word}",
                     help_hints=[
-                        f"Run `{prefix} ui` or `{prefix} screen` to inspect the current screen",
+                        f"Run `{prefix} ui{_window_flag(window)}` or `{prefix} screen` to inspect the current screen",
                     ],
                 )
             sleep_s = min(interval_ms / 1000.0, max(0.01, deadline - now))

@@ -2,12 +2,50 @@ from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .errors import RuntimeAxiError
 
 _BOUNDS_RE = re.compile(r"^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$")
+
+# Server window type -> the short name used by `--window` and the `windows` table.
+_WINDOW_TYPE_SHORT: dict[str, str] = {
+    "application": "app",
+    "input_method": "ime",
+    "system": "system",
+    "accessibility_overlay": "overlay",
+    "split_screen_divider": "divider",
+    "magnification_overlay": "magnifier",
+}
+
+# Type the agent gives the one window it reports when the device returns no window list.
+FALLBACK_WINDOW_TYPE = "active"
+
+
+@dataclass
+class UiWindow:
+    index: int
+    window_id: int
+    type: str
+    title: str
+    pkg: str
+    layer: int
+    active: bool
+    focused: bool
+    bounds: tuple[int, int, int, int]
+    node_count: int = 0
+
+    def to_row(self) -> dict[str, Any]:
+        return {
+            "win": self.index,
+            "type": self.type,
+            "title": self.title or "-",
+            "pkg": self.pkg or "-",
+            "layer": self.layer,
+            "active": self.active,
+            "nodes": self.node_count,
+        }
 
 
 @dataclass
@@ -34,6 +72,8 @@ class UiNode:
     selected: bool
     password: bool
     hoisted_label: str = ""
+    # Index of the owning window in an all-windows dump; None for an active-window dump.
+    win: int | None = None
 
     @property
     def label(self) -> str:
@@ -68,6 +108,7 @@ class UiNode:
     def to_row(self, index: int, fields: tuple[str, ...]) -> dict[str, Any]:
         values: dict[str, Any] = {
             "i": index,
+            "win": self.win if self.win is not None else "-",
             "label": self.label or "-",
             "text": self.text,
             "desc": self.desc,
@@ -99,6 +140,10 @@ class UiSnapshot:
     children_map: dict[int, list[int]]
     width: int = 0
     height: int = 0
+    # True when the XML came from /hierarchy?windows=true; `windows` then lists the windows
+    # that passed the type filter, top-most first.
+    multi_window: bool = False
+    windows: list[UiWindow] = field(default_factory=list)
 
     def screen_size(self) -> tuple[int, int] | None:
         if self.width > 0 and self.height > 0:
@@ -181,7 +226,20 @@ def _hoist_labels(nodes: list[UiNode], children_map: dict[int, list[int]]) -> No
                 node.hoisted_label = " - ".join(collected)
 
 
-def parse_hierarchy_xml(xml_text: str) -> UiSnapshot:
+def _parse_int(raw: str | None, default: int = 0) -> int:
+    try:
+        return int((raw or "").strip())
+    except ValueError:
+        return default
+
+
+def parse_hierarchy_xml(xml_text: str, window_type: str | None = None) -> UiSnapshot:
+    """Parse a /hierarchy response.
+
+    window_type keeps only windows of that short type (app, ime, system, overlay, ...) from an
+    all-windows dump; None keeps every window. It has no effect on an active-window dump, and
+    it never drops a FALLBACK_WINDOW_TYPE window.
+    """
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
@@ -199,11 +257,32 @@ def parse_hierarchy_xml(xml_text: str) -> UiSnapshot:
     except ValueError:
         width, height = 0, 0
 
+    multi_window = "windows" in root.attrib
     nodes: list[UiNode] = []
     children_map: dict[int, list[int]] = {}
+    windows: list[UiWindow] = []
 
-    def walk(elem: ET.Element, parent_id: int | None) -> None:
-        if elem.tag == "node":
+    def walk(elem: ET.Element, parent_id: int | None, win: UiWindow | None) -> None:
+        if elem.tag == "window":
+            raw_type = elem.attrib.get("type", "").strip()
+            win = UiWindow(
+                index=_parse_int(elem.attrib.get("index"), len(windows)),
+                window_id=_parse_int(elem.attrib.get("id"), -1),
+                type=_WINDOW_TYPE_SHORT.get(raw_type, raw_type or "unknown"),
+                title=elem.attrib.get("title", "").strip(),
+                pkg=elem.attrib.get("package", "").strip(),
+                layer=_parse_int(elem.attrib.get("layer")),
+                active=_parse_bool(elem.attrib.get("active")),
+                focused=_parse_bool(elem.attrib.get("focused")),
+                bounds=_parse_bounds(elem.attrib.get("bounds")),
+            )
+            # A filtered-out window is skipped whole, so node ids stay dense and parent links valid.
+            # The fallback window's real type is unknown, so no filter drops it; callers decide.
+            if window_type is not None and win.type not in (window_type, FALLBACK_WINDOW_TYPE):
+                return
+            windows.append(win)
+            next_parent = None
+        elif elem.tag == "node":
             node_id = len(nodes)
             bounds = _parse_bounds(elem.attrib.get("bounds"))
             left, top, right, bottom = bounds
@@ -230,8 +309,11 @@ def parse_hierarchy_xml(xml_text: str) -> UiSnapshot:
                 focused=_parse_bool(elem.attrib.get("focused")),
                 selected=_parse_bool(elem.attrib.get("selected")),
                 password=_parse_bool(elem.attrib.get("password")),
+                win=win.index if win is not None else None,
             )
             nodes.append(node)
+            if win is not None:
+                win.node_count += 1
             if parent_id is not None:
                 children_map.setdefault(parent_id, []).append(node_id)
             next_parent = node_id
@@ -239,11 +321,19 @@ def parse_hierarchy_xml(xml_text: str) -> UiSnapshot:
             next_parent = parent_id
 
         for child in elem:
-            walk(child, next_parent)
+            walk(child, next_parent, win)
 
-    walk(root, None)
+    walk(root, None, None)
     _hoist_labels(nodes, children_map)
-    return UiSnapshot(rotation=rotation, nodes=nodes, children_map=children_map, width=width, height=height)
+    return UiSnapshot(
+        rotation=rotation,
+        nodes=nodes,
+        children_map=children_map,
+        width=width,
+        height=height,
+        multi_window=multi_window,
+        windows=windows,
+    )
 
 
 def _match_str(haystack: str, needle: str, exact: bool) -> bool:

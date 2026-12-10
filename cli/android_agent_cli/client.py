@@ -169,9 +169,12 @@ class AgentClient:
     def get_info(self) -> dict[str, Any]:
         return self.request("GET", "/info").json()
 
-    def get_hierarchy(self, compressed: bool = True) -> str:
-        val = "true" if compressed else "false"
-        return self.request("GET", "/hierarchy", params={"compressed": val}).text()
+    def get_hierarchy(self, compressed: bool = True, windows: bool = False) -> str:
+        params = {"compressed": "true" if compressed else "false"}
+        if windows:
+            # Only sent when asked for, so the default request stays what older agents expect.
+            params["windows"] = "true"
+        return self.request("GET", "/hierarchy", params=params).text()
 
     def get_screenshot(
         self,

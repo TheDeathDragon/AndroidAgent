@@ -9,6 +9,7 @@ import android.graphics.Point
 import android.graphics.Rect
 import android.hardware.display.DisplayManagerGlobal
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.util.Xml
 import org.xmlpull.v1.XmlSerializer
 import java.io.StringWriter
@@ -17,14 +18,21 @@ class UiHierarchy(private val uiAutomation: UiAutomation) {
 
     private val dumpLock = Any()
     private var lastCompressed: Boolean? = null
+    private var windowsEnabled: Boolean = false
 
-    fun dump(compressed: Boolean): String {
+    // allWindows=false dumps the active window only, in the original <hierarchy><node> shape.
+    // allWindows=true dumps every interactive window (app, IME, system bars, overlays), each
+    // tree wrapped in a <window> element, top-most first.
+    fun dump(compressed: Boolean, allWindows: Boolean = false): String {
         synchronized(dumpLock) {
-            configureCompressionLocked(compressed)
+            configureServiceLocked(compressed, allWindows)
             val display = DisplayManagerGlobal.getInstance().getRealDisplay(0)
             val rotation: Int = display.rotation
             val size = Point()
             display.getRealSize(size)
+            if (allWindows) {
+                return buildWindowsXml(rotation, size.x, size.y)
+            }
             val root: AccessibilityNodeInfo = uiAutomation.rootInActiveWindow
                 ?: return "<?xml version=\"1.0\" encoding=\"UTF-8\"?><hierarchy rotation=\"$rotation\" width=\"${size.x}\" height=\"${size.y}\"/>"
             return try {
@@ -35,16 +43,25 @@ class UiHierarchy(private val uiAutomation: UiAutomation) {
         }
     }
 
-    private fun configureCompressionLocked(compressed: Boolean) {
-        if (lastCompressed == compressed) return
+    // FLAG_RETRIEVE_INTERACTIVE_WINDOWS is switched on by the first all-windows dump and then
+    // left on: toggling it per request would make the system rebuild its window list each time.
+    private fun configureServiceLocked(compressed: Boolean, allWindows: Boolean) {
+        val needWindows = allWindows && !windowsEnabled
+        if (lastCompressed == compressed && !needWindows) return
         val serviceInfo = uiAutomation.serviceInfo ?: return
-        if (compressed) {
-            serviceInfo.flags = serviceInfo.flags and FLAG_INCLUDE_NOT_IMPORTANT_VIEWS.inv()
+        var flags = serviceInfo.flags
+        flags = if (compressed) {
+            flags and FLAG_INCLUDE_NOT_IMPORTANT_VIEWS.inv()
         } else {
-            serviceInfo.flags = serviceInfo.flags or FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+            flags or FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
         }
+        if (allWindows || windowsEnabled) {
+            flags = flags or FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        }
+        serviceInfo.flags = flags
         uiAutomation.serviceInfo = serviceInfo
         lastCompressed = compressed
+        if (allWindows) windowsEnabled = true
     }
 
     private fun buildXml(root: AccessibilityNodeInfo, rotation: Int, width: Int, height: Int): String {
@@ -60,6 +77,130 @@ class UiHierarchy(private val uiAutomation: UiAutomation) {
         serializer.endTag(NS, "hierarchy")
         serializer.endDocument()
         return writer.toString()
+    }
+
+    private fun buildWindowsXml(rotation: Int, width: Int, height: Int): String {
+        val windows: List<AccessibilityWindowInfo> = try {
+            uiAutomation.windows.sortedByDescending { it.layer }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        val writer = StringWriter()
+        val serializer: XmlSerializer = Xml.newSerializer()
+        serializer.setOutput(writer)
+        serializer.startDocument("UTF-8", true)
+        serializer.startTag(NS, "hierarchy")
+        serializer.attribute(NS, "rotation", rotation.toString())
+        serializer.attribute(NS, "width", width.toString())
+        serializer.attribute(NS, "height", height.toString())
+        if (windows.isEmpty()) {
+            // Some ROMs hand UiAutomation an empty window list. Report the active window as
+            // the only one (type "active") so selectors keep working instead of seeing nothing.
+            val root: AccessibilityNodeInfo? = uiAutomation.rootInActiveWindow
+            serializer.attribute(NS, "windows", if (root == null) "0" else "1")
+            if (root != null) {
+                try {
+                    val bounds = Rect()
+                    root.getBoundsInScreen(bounds)
+                    startWindowTag(serializer, 0, -1, "active", 0, null, true, true, bounds, root.packageName)
+                    dumpNode(root, serializer, 0, width, height)
+                    serializer.endTag(NS, "window")
+                } finally {
+                    root.recycle()
+                }
+            }
+        } else {
+            serializer.attribute(NS, "windows", windows.size.toString())
+            var next = 0
+            try {
+                while (next < windows.size) {
+                    dumpWindow(windows[next], serializer, next, width, height)
+                    next++
+                }
+            } finally {
+                // dumpWindow recycles the window it was given; if it threw, the ones after it
+                // were never handed over.
+                for (i in next + 1 until windows.size) {
+                    try { windows[i].recycle() } catch (_: Throwable) {}
+                }
+            }
+        }
+        serializer.endTag(NS, "hierarchy")
+        serializer.endDocument()
+        return writer.toString()
+    }
+
+    private fun dumpWindow(
+        window: AccessibilityWindowInfo,
+        serializer: XmlSerializer,
+        index: Int,
+        width: Int,
+        height: Int
+    ) {
+        // A window can go away between getWindows() and the walk; its root is then null or
+        // throws, and the window is reported without nodes rather than failing the dump.
+        val root: AccessibilityNodeInfo? = try {
+            window.root
+        } catch (_: Throwable) {
+            null
+        }
+        try {
+            val bounds = Rect()
+            window.getBoundsInScreen(bounds)
+            startWindowTag(
+                serializer,
+                index,
+                window.id,
+                windowTypeName(window.type),
+                window.layer,
+                window.title,
+                window.isActive,
+                window.isFocused,
+                bounds,
+                root?.packageName
+            )
+            if (root != null) {
+                dumpNode(root, serializer, 0, width, height)
+            }
+            serializer.endTag(NS, "window")
+        } finally {
+            try { root?.recycle() } catch (_: Throwable) {}
+            try { window.recycle() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun startWindowTag(
+        serializer: XmlSerializer,
+        index: Int,
+        id: Int,
+        type: String,
+        layer: Int,
+        title: CharSequence?,
+        active: Boolean,
+        focused: Boolean,
+        bounds: Rect,
+        packageName: CharSequence?
+    ) {
+        serializer.startTag(NS, "window")
+        serializer.attribute(NS, "index", index.toString())
+        serializer.attribute(NS, "id", id.toString())
+        serializer.attribute(NS, "type", type)
+        serializer.attribute(NS, "layer", layer.toString())
+        serializer.attribute(NS, "title", sanitize(title))
+        serializer.attribute(NS, "package", sanitize(packageName))
+        serializer.attribute(NS, "active", active.toString())
+        serializer.attribute(NS, "focused", focused.toString())
+        serializer.attribute(NS, "bounds", "[${bounds.left},${bounds.top}][${bounds.right},${bounds.bottom}]")
+    }
+
+    private fun windowTypeName(type: Int): String = when (type) {
+        AccessibilityWindowInfo.TYPE_APPLICATION -> "application"
+        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> "input_method"
+        AccessibilityWindowInfo.TYPE_SYSTEM -> "system"
+        AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> "accessibility_overlay"
+        AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> "split_screen_divider"
+        TYPE_MAGNIFICATION_OVERLAY -> "magnification_overlay"
+        else -> "type_$type"
     }
 
     private fun dumpNode(node: AccessibilityNodeInfo, serializer: XmlSerializer, index: Int, width: Int, height: Int) {
@@ -129,5 +270,8 @@ class UiHierarchy(private val uiAutomation: UiAutomation) {
     companion object {
         private const val NS: String = ""
         private const val FLAG_INCLUDE_NOT_IMPORTANT_VIEWS: Int = 2
+        private const val FLAG_RETRIEVE_INTERACTIVE_WINDOWS: Int = 0x40
+        // AccessibilityWindowInfo.TYPE_MAGNIFICATION_OVERLAY, added in API 30 (minSdk is 29).
+        private const val TYPE_MAGNIFICATION_OVERLAY: Int = 6
     }
 }

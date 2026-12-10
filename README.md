@@ -12,7 +12,7 @@ install, no permissions beyond `shell` uid.
 
 - `/screenshot` via `UiAutomation.takeScreenshot()` or persistent `VirtualDisplay` mirror (`fast=true`) with PNG, JPEG, and raw RGBA output, downscaling, region cropping (`crop`), and per-frame encoding cache
 - `/input/*` low-latency touch, swipe, key, global action, and batched gesture injection via direct `InputManager` fast path with `UiAutomation.injectInputEvent()` fallback
-- `/hierarchy` via `AccessibilityNodeInfo` walk (~10x faster than `uiautomator dump`)
+- `/hierarchy` via `AccessibilityNodeInfo` walk (~10x faster than `uiautomator dump`); `windows=true` covers every window on screen (keyboard, system bars, notification shade, dialogs), not only the active one
 - `/packages`, `/icon`, `/signature`, `/device-info` from `PackageManager` + `dumpsys`
 - HTTP/1.1 Keep-Alive with loopback-only binding (`127.0.0.1`), reachable through `adb forward`
 - Zero external dependencies, standalone DEX JAR for `app_process`
@@ -56,7 +56,7 @@ All endpoints support HTTP/1.1 Keep-Alive (up to 1000 requests per connection, 1
 | Method   | Path                          | Returns / Notes                                                   |
 |----------|-------------------------------|-------------------------------------------------------------------|
 | GET      | `/health`                     | text `ok`                                                         |
-| GET      | `/hierarchy?compressed=true`  | `application/xml`                                                 |
+| GET      | `/hierarchy?compressed=true`  | `application/xml`; active window. `windows=true`: every interactive window, top-most first, each tree inside `<window index id type layer title package active focused bounds>` (`type`: `application`, `input_method`, `system`, `accessibility_overlay`, `split_screen_divider`, `magnification_overlay`) |
 | GET      | `/screenshot`                 | `image/png`, `image/jpeg`, or `application/octet-stream` (RGBA)   |
 | GET/POST | `/input/tap`                  | JSON `{"ok":true}` (params or JSON: `x`, `y`, `durationMs`, `sync`) |
 | GET/POST | `/input/swipe`                | JSON `{"ok":true}` (params or JSON: `x1`, `y1`, `x2`, `y2`, `durationMs`, `steps`, `holdMs`, `sync`) |
@@ -68,7 +68,7 @@ All endpoints support HTTP/1.1 Keep-Alive (up to 1000 requests per connection, 1
 | GET      | `/icon?pkg=<name>`            | `image/png`                                                       |
 | GET      | `/signature?pkg=<name>`       | text (V1/V2/V3/V4 schemes); 404 when the package is not installed |
 | GET      | `/device-info`                | JSON (14-section profile)                                         |
-| GET      | `/info`                       | JSON (`brand`/`model`/`sdk`/`release`/`agentVersion`/`agentVersionCode`/`jarSha256`, current-rotation `width`/`height`/`rotation`, `features` e.g. `swipe-easing`) |
+| GET      | `/info`                       | JSON (`brand`/`model`/`sdk`/`release`/`agentVersion`/`agentVersionCode`/`jarSha256`, current-rotation `width`/`height`/`rotation`, `features` e.g. `swipe-easing`, `hierarchy-windows`) |
 | GET      | `/locales`                    | JSON (`current` + supported `locales`)                            |
 | GET      | `/set-locale?tag=<bcp47>`     | JSON; 400 with `{"ok":false,"error":...}` for a missing or invalid tag |
 | GET      | `/stop`                       | text `stopping` (clean shutdown)                                  |

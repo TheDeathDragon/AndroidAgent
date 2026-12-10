@@ -12,7 +12,7 @@
 
 - `/screenshot` 支持 `UiAutomation.takeScreenshot()` 与常驻 `VirtualDisplay` 镜像 (`fast=true`), 支持 PNG/JPEG/RGBA 输出、缩放、区域裁剪 (`crop`) 与同帧编码缓存
 - `/input/*` 优先通过直连 `InputManager` 快速路径注入点击、滑动、按键与批量手势, 不可用时自动回退至 `UiAutomation.injectInputEvent()`
-- `/hierarchy` 走 `AccessibilityNodeInfo` 遍历 (比 `uiautomator dump` 快约 10x)
+- `/hierarchy` 走 `AccessibilityNodeInfo` 遍历 (比 `uiautomator dump` 快约 10x)；`windows=true` 覆盖屏幕上的所有窗口 (输入法、系统栏、通知栏、对话框)，而不只是活动窗口
 - `/packages`、`/icon`、`/signature`、`/device-info` 由 `PackageManager` + `dumpsys` 提供
 - 支持 HTTP/1.1 Keep-Alive, 仅监听 `127.0.0.1`, 必须通过 `adb forward` 访问
 - 零外部依赖, 独立 DEX JAR, 供 `app_process` 直接运行
@@ -55,7 +55,7 @@ curl http://127.0.0.1:9500/health
 | Method   | Path                          | 返回 / 说明                                                       |
 |----------|-------------------------------|-------------------------------------------------------------------|
 | GET      | `/health`                     | 文本 `ok`                                                         |
-| GET      | `/hierarchy?compressed=true`  | `application/xml`                                                 |
+| GET      | `/hierarchy?compressed=true`  | `application/xml`；活动窗口。`windows=true`：所有可交互窗口，按层级从上到下，每棵树包在 `<window index id type layer title package active focused bounds>` 中 (`type`：`application`、`input_method`、`system`、`accessibility_overlay`、`split_screen_divider`、`magnification_overlay`) |
 | GET      | `/screenshot`                 | `image/png`、`image/jpeg` 或 `application/octet-stream` (原始 RGBA) |
 | GET/POST | `/input/tap`                  | JSON `{"ok":true}` (查询参数或 JSON: `x`, `y`, `durationMs`, `sync`) |
 | GET/POST | `/input/swipe`                | JSON `{"ok":true}` (查询参数或 JSON: `x1`, `y1`, `x2`, `y2`, `durationMs`, `steps`, `holdMs`, `sync`) |
@@ -67,7 +67,7 @@ curl http://127.0.0.1:9500/health
 | GET      | `/icon?pkg=<name>`            | `image/png`                                                       |
 | GET      | `/signature?pkg=<name>`       | 文本 (V1/V2/V3/V4 签名方案)；包未安装时返回 404                   |
 | GET      | `/device-info`                | JSON (14 段设备画像)                                              |
-| GET      | `/info`                       | JSON (`brand`/`model`/`sdk`/`release`/`agentVersion`/`agentVersionCode`/`jarSha256`，当前旋转方向下的 `width`/`height`/`rotation`，以及 `features`，如 `swipe-easing`) |
+| GET      | `/info`                       | JSON (`brand`/`model`/`sdk`/`release`/`agentVersion`/`agentVersionCode`/`jarSha256`，当前旋转方向下的 `width`/`height`/`rotation`，以及 `features`，如 `swipe-easing`、`hierarchy-windows`) |
 | GET      | `/locales`                    | JSON（`current` 和支持的 `locales`）                              |
 | GET      | `/set-locale?tag=<bcp47>`     | JSON；缺少或非法 tag 时返回 400 `{"ok":false,"error":...}`        |
 | GET      | `/stop`                       | 文本 `stopping` (优雅关停)                                        |

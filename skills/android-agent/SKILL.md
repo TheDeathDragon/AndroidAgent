@@ -100,10 +100,11 @@ android-agent screen --fast --scale 0.3
 
 ### `ui` (aliases: `hierarchy`)
 
-Inspect active window UI hierarchy as compact TOON table or raw XML.
+Inspect the UI hierarchy of the active window, or of every window on screen, as compact TOON table or raw XML.
 
-Usage: `android-agent ui [--query STR] [--text STR] [--id STR] [--clickable] [--scrollable] [--all] [--uncompressed] [--fields CSV] [--limit 50] [--full] [--xml]`
+Usage: `android-agent ui [--window active|all|app|ime|system|overlay] [--query STR] [--text STR] [--id STR] [--clickable] [--scrollable] [--all] [--uncompressed] [--fields CSV] [--limit 50] [--full] [--xml]`
 
+- `--window WHICH`: Windows to list: active (default, one window), all, or one type: app, ime (keyboard), system (status/navigation bar, notification shade, system dialogs), overlay
 - `--query STR`: Case-insensitive match across label, text, desc, and res_id
 - `--text STR`: Case-insensitive match on text, content-desc, or hoisted label
 - `--id STR`: Case-insensitive match on resource-id
@@ -114,12 +115,14 @@ Usage: `android-agent ui [--query STR] [--text STR] [--id STR] [--clickable] [--
 - `--fields CSV`: Comma-separated columns to output
 - `--limit N`: Maximum rows to show (default: 50)
 - `--full`: Disable row limit or XML truncation
-- `--xml`: Return raw XML (truncated at 2000 chars unless --full)
+- `--xml`: Return raw XML (truncated at 2000 chars unless --full); with a --window other than active it is the unfiltered all-windows XML
 
 ```sh
 android-agent ui
 android-agent ui --query Wi-Fi
 android-agent ui --clickable --fields i,label,cx,cy
+android-agent ui --window all
+android-agent ui --window ime
 android-agent ui --xml --full
 ```
 
@@ -127,11 +130,12 @@ android-agent ui --xml --full
 
 Tap screen coordinates or find and tap a UI element in one command.
 
-Usage: `android-agent tap (<x> <y> | --text STR | --id STR | --query STR) [--exact] [--index N] [--duration 0] [--no-sync]`
+Usage: `android-agent tap (<x> <y> | --text STR | --id STR | --query STR) [--window active|all|app|ime|system|overlay] [--exact] [--index N] [--duration 0] [--no-sync]`
 
 - `--text STR`: Find element by text, content-desc, or hoisted label
 - `--id STR`: Find element by resource-id
 - `--query STR`: Find element by label, text, desc, or resource-id
+- `--window WHICH`: Windows the selector searches: active (default), all, app, ime, system, overlay
 - `--exact`: Require exact case-insensitive match for selector
 - `--index N`: Disambiguate multi-match selector by 0-based index
 - `--duration MS`: Hold duration in ms for long-press (0..30000, default: 0)
@@ -142,6 +146,7 @@ android-agent tap 540 1200
 android-agent tap 540 1200 --no-sync
 android-agent tap --text Settings
 android-agent tap --id search_bar --duration 600
+android-agent tap --text "Clear all" --window system
 ```
 
 ### `swipe`
@@ -183,11 +188,12 @@ android-agent key KEYCODE_DPAD_DOWN,enter --interval 80
 
 Type or set text in the focused input or a matched UI element.
 
-Usage: `android-agent type [<text>] [--text STR | --id STR | --query STR] [--exact] [--index N] [--clear] [--submit] [--no-sync]`
+Usage: `android-agent type [<text>] [--text STR | --id STR | --query STR] [--window active|all|app|ime|system|overlay] [--exact] [--index N] [--clear] [--submit] [--no-sync]`
 
 - `--text STR`: Tap matching element by text, content-desc, or hoisted label before typing
 - `--id STR`: Tap matching element by resource-id before typing
 - `--query STR`: Tap matching element by label, text, desc, or resource-id before typing
+- `--window WHICH`: Windows the target selector searches: active (default), all, app, ime, system, overlay
 - `--exact`: Require exact case-insensitive match for target selector
 - `--index N`: Disambiguate multi-match target selector by 0-based index
 - `--clear`: Replace/clear existing field text before typing
@@ -204,11 +210,12 @@ android-agent type --clear
 
 Poll UI hierarchy over Keep-Alive until a matching element appears or disappears.
 
-Usage: `android-agent wait (--text STR | --id STR | --query STR) [--exact] [--gone] [--all] [--timeout 10] [--interval 250]`
+Usage: `android-agent wait (--text STR | --id STR | --query STR) [--window active|all|app|ime|system|overlay] [--exact] [--gone] [--all] [--timeout 10] [--interval 250]`
 
 - `--text STR`: Match element by text, content-desc, or hoisted label
 - `--id STR`: Match element by resource-id
 - `--query STR`: Match element by label, text, desc, or resource-id
+- `--window WHICH`: Windows polled for the selector: active (default), all, app, ime, system, overlay
 - `--exact`: Require exact case-insensitive match
 - `--gone`: Wait until no matching element remains visible
 - `--all`: Include non-interactive nodes when matching
@@ -219,6 +226,7 @@ Usage: `android-agent wait (--text STR | --id STR | --query STR) [--exact] [--go
 android-agent wait --text "Wi-Fi"
 android-agent wait --id loading_spinner --gone --timeout 15
 android-agent wait --query "Search" --all --interval 200
+android-agent wait --text "Allow" --window all
 ```
 
 ### `launch` (aliases: `open`, `start-app`)
@@ -375,4 +383,5 @@ android-agent skill --check
 - `tap` and `type` accept `--text/--id/--query` to find and tap a UI element over one Keep-Alive connection, walking up to clickable ancestors and returning an inline candidate table on ambiguous matches.
 - `wait` polls `/hierarchy` over a single Keep-Alive connection until a selector appears (or disappears with `--gone`), avoiding multi-turn shell polling loops.
 - `ui` defaults to interactive nodes with container label hoisting; pass `--all` for every node or `--xml` for raw hierarchy XML.
+- `ui`, `tap`, `type`, and `wait` read only the active window by default. `--window all` (or `app`, `ime`, `system`, `overlay`) reads every window on screen: the keyboard, status and navigation bars, the notification shade, permission and system dialogs, split-screen apps. `ui` then prints a `windows` table, top-most first, and a `win` column on each node. A node in a lower window can sit under a window above it; a tap at its coordinates lands on the upper window.
 - Run `android-agent setup` to install ambient `SessionStart` hooks for Claude Code, Codex, and OpenCode.
