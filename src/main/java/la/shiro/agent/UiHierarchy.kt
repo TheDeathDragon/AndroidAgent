@@ -250,7 +250,11 @@ class UiHierarchy(private val uiAutomation: UiAutomation) {
     ) {
         val childCount: Int = parent.childCount
         for (i in 0 until childCount) {
-            val child: AccessibilityNodeInfo = parent.getChild(i) ?: continue
+            val child: AccessibilityNodeInfo? = parent.getChild(i)
+            if (child == null) {
+                next[0]++
+                continue
+            }
             try {
                 if (compressed && isOmitted(child)) {
                     dumpChildren(child, serializer, next, width, height, true)
