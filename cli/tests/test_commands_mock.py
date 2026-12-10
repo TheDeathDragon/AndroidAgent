@@ -3,6 +3,8 @@ from __future__ import annotations
 import http.server
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -534,6 +536,23 @@ class TestCommandsMock(unittest.TestCase):
         self.assertEqual(code_idx, 0)
         self.assertIn("label: Item B", out_idx)
         self.assertIn("y: 650", out_idx)
+
+    def test_output_is_utf8_whatever_the_pipe_encoding(self) -> None:
+        # A pipe on Windows defaults to the ANSI code page. Under cp936 the non-breaking hyphen
+        # Settings uses in "Wi\u2011Fi" cannot be encoded at all, and "\u00b0" comes out as GBK bytes.
+        self.srv.hierarchy_xml = MOCK_HIERARCHY_XML.replace('text="Item A"', 'text="Wi\u2011Fi 65\u00b0F"')
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+        env["PYTHONIOENCODING"] = "cp936"
+        cli = Path(__file__).resolve().parent.parent / "android_agent.py"
+        proc = subprocess.run(
+            [sys.executable, str(cli), "--host", "127.0.0.1", "-p", str(self.port), "ui"],
+            capture_output=True,
+            env=env,
+            timeout=30,
+        )
+        out = proc.stdout.decode("utf-8")
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("Wi\u2011Fi 65\u00b0F", out)
 
     def test_swipe_directional_hierarchy_and_screenshot_fallback(self) -> None:
         code, out, _ = self._run(["swipe", "up", "--distance", "0.5"])

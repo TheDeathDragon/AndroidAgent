@@ -13,6 +13,22 @@ from .spec import render_command_help, render_top_level_help
 from .toon import encode
 
 
+def _use_utf8(stream: TextIO) -> None:
+    """Switch one of the process's own output streams to UTF-8.
+
+    A pipe on Windows defaults to the ANSI code page. Device text outside that page (an emoji,
+    or under cp936 the non-breaking hyphen in Settings' "Wi-Fi") raised UnicodeEncodeError and
+    failed the command; text inside it reached the reading agent as mojibake.
+    """
+    reconfigure = getattr(stream, "reconfigure", None)
+    if reconfigure is None:
+        return
+    try:
+        reconfigure(encoding="utf-8", errors="backslashreplace")
+    except (ValueError, OSError):
+        pass
+
+
 def _write_stdout(text: str, stream: TextIO) -> None:
     stream.write(text)
     stream.flush()
@@ -27,6 +43,11 @@ def main(
     args = sys.argv[1:] if argv is None else argv
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
+    # Only the real streams: a caller that passes its own stream has chosen its encoding.
+    if stdout is None:
+        _use_utf8(out)
+    if stderr is None:
+        _use_utf8(err)
 
     hook_mode = "--hook" in args
     try:
