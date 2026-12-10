@@ -17,7 +17,7 @@ import java.io.StringWriter
 class UiHierarchy(private val uiAutomation: UiAutomation) {
 
     private val dumpLock = Any()
-    private var lastCompressed: Boolean? = null
+    private var serviceConfigured: Boolean = false
     private var windowsEnabled: Boolean = false
 
     // allWindows=false dumps the active window only, in the original <hierarchy><node> shape.
@@ -25,46 +25,45 @@ class UiHierarchy(private val uiAutomation: UiAutomation) {
     // tree wrapped in a <window> element, top-most first.
     fun dump(compressed: Boolean, allWindows: Boolean = false): String {
         synchronized(dumpLock) {
-            configureServiceLocked(compressed, allWindows)
+            configureServiceLocked(allWindows)
             val display = DisplayManagerGlobal.getInstance().getRealDisplay(0)
             val rotation: Int = display.rotation
             val size = Point()
             display.getRealSize(size)
             if (allWindows) {
-                return buildWindowsXml(rotation, size.x, size.y)
+                return buildWindowsXml(rotation, size.x, size.y, compressed)
             }
             val root: AccessibilityNodeInfo = uiAutomation.rootInActiveWindow
                 ?: return "<?xml version=\"1.0\" encoding=\"UTF-8\"?><hierarchy rotation=\"$rotation\" width=\"${size.x}\" height=\"${size.y}\"/>"
             return try {
-                buildXml(root, rotation, size.x, size.y)
+                buildXml(root, rotation, size.x, size.y, compressed)
             } finally {
                 root.recycle()
             }
         }
     }
 
-    // FLAG_RETRIEVE_INTERACTIVE_WINDOWS is switched on by the first all-windows dump and then
-    // left on: toggling it per request would make the system rebuild its window list each time.
-    private fun configureServiceLocked(compressed: Boolean, allWindows: Boolean) {
+    // The service flags are set once: setServiceInfo clears UiAutomation's node cache, and the
+    // next walk then fetches every node over IPC (200-300 ms for Settings instead of 3-8 ms).
+    // Toggling FLAG_INCLUDE_NOT_IMPORTANT_VIEWS per request did that whenever two clients, or
+    // one client's tools, asked for different `compressed` values. Unimportant views are
+    // therefore always fetched and `compressed` is applied while walking (see isOmitted).
+    // FLAG_RETRIEVE_INTERACTIVE_WINDOWS joins on the first all-windows dump and stays on.
+    private fun configureServiceLocked(allWindows: Boolean) {
         val needWindows = allWindows && !windowsEnabled
-        if (lastCompressed == compressed && !needWindows) return
+        if (serviceConfigured && !needWindows) return
         val serviceInfo = uiAutomation.serviceInfo ?: return
-        var flags = serviceInfo.flags
-        flags = if (compressed) {
-            flags and FLAG_INCLUDE_NOT_IMPORTANT_VIEWS.inv()
-        } else {
-            flags or FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
-        }
+        var flags = serviceInfo.flags or FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
         if (allWindows || windowsEnabled) {
             flags = flags or FLAG_RETRIEVE_INTERACTIVE_WINDOWS
         }
         serviceInfo.flags = flags
         uiAutomation.serviceInfo = serviceInfo
-        lastCompressed = compressed
+        serviceConfigured = true
         if (allWindows) windowsEnabled = true
     }
 
-    private fun buildXml(root: AccessibilityNodeInfo, rotation: Int, width: Int, height: Int): String {
+    private fun buildXml(root: AccessibilityNodeInfo, rotation: Int, width: Int, height: Int, compressed: Boolean): String {
         val writer = StringWriter()
         val serializer: XmlSerializer = Xml.newSerializer()
         serializer.setOutput(writer)
@@ -73,13 +72,13 @@ class UiHierarchy(private val uiAutomation: UiAutomation) {
         serializer.attribute(NS, "rotation", rotation.toString())
         serializer.attribute(NS, "width", width.toString())
         serializer.attribute(NS, "height", height.toString())
-        dumpNode(root, serializer, 0, width, height)
+        dumpNode(root, serializer, 0, width, height, compressed)
         serializer.endTag(NS, "hierarchy")
         serializer.endDocument()
         return writer.toString()
     }
 
-    private fun buildWindowsXml(rotation: Int, width: Int, height: Int): String {
+    private fun buildWindowsXml(rotation: Int, width: Int, height: Int, compressed: Boolean): String {
         val windows: List<AccessibilityWindowInfo> = try {
             uiAutomation.windows.sortedByDescending { it.layer }
         } catch (_: Throwable) {
@@ -103,7 +102,7 @@ class UiHierarchy(private val uiAutomation: UiAutomation) {
                     val bounds = Rect()
                     root.getBoundsInScreen(bounds)
                     startWindowTag(serializer, 0, -1, "active", 0, null, true, true, bounds, root.packageName)
-                    dumpNode(root, serializer, 0, width, height)
+                    dumpNode(root, serializer, 0, width, height, compressed)
                     serializer.endTag(NS, "window")
                 } finally {
                     root.recycle()
@@ -114,7 +113,7 @@ class UiHierarchy(private val uiAutomation: UiAutomation) {
             var next = 0
             try {
                 while (next < windows.size) {
-                    dumpWindow(windows[next], serializer, next, width, height)
+                    dumpWindow(windows[next], serializer, next, width, height, compressed)
                     next++
                 }
             } finally {
@@ -135,7 +134,8 @@ class UiHierarchy(private val uiAutomation: UiAutomation) {
         serializer: XmlSerializer,
         index: Int,
         width: Int,
-        height: Int
+        height: Int,
+        compressed: Boolean
     ) {
         // A window can go away between getWindows() and the walk; its root is then null or
         // throws, and the window is reported without nodes rather than failing the dump.
@@ -160,7 +160,7 @@ class UiHierarchy(private val uiAutomation: UiAutomation) {
                 root?.packageName
             )
             if (root != null) {
-                dumpNode(root, serializer, 0, width, height)
+                dumpNode(root, serializer, 0, width, height, compressed)
             }
             serializer.endTag(NS, "window")
         } finally {
@@ -203,7 +203,14 @@ class UiHierarchy(private val uiAutomation: UiAutomation) {
         else -> "type_$type"
     }
 
-    private fun dumpNode(node: AccessibilityNodeInfo, serializer: XmlSerializer, index: Int, width: Int, height: Int) {
+    private fun dumpNode(
+        node: AccessibilityNodeInfo,
+        serializer: XmlSerializer,
+        index: Int,
+        width: Int,
+        height: Int,
+        compressed: Boolean
+    ) {
         serializer.startTag(NS, "node")
         serializer.attribute(NS, "index", index.toString())
         serializer.attribute(NS, "text", sanitize(node.text))
@@ -225,18 +232,59 @@ class UiHierarchy(private val uiAutomation: UiAutomation) {
         node.getBoundsInScreen(bounds)
         bounds.intersect(0, 0, width, height)
         serializer.attribute(NS, "bounds", "[${bounds.left},${bounds.top}][${bounds.right},${bounds.bottom}]")
-        val childCount: Int = node.childCount
+        dumpChildren(node, serializer, IntArray(1), width, height, compressed)
+        serializer.endTag(NS, "node")
+    }
+
+    // `next` numbers children within the emitted parent. An omitted node's children take its
+    // place in that numbering, as they do in the tree the framework builds without
+    // FLAG_INCLUDE_NOT_IMPORTANT_VIEWS (ViewGroup.addChildrenForAccessibility). Invisible
+    // children still use up an index, as before.
+    private fun dumpChildren(
+        parent: AccessibilityNodeInfo,
+        serializer: XmlSerializer,
+        next: IntArray,
+        width: Int,
+        height: Int,
+        compressed: Boolean
+    ) {
+        val childCount: Int = parent.childCount
         for (i in 0 until childCount) {
-            val child: AccessibilityNodeInfo = node.getChild(i) ?: continue
+            val child: AccessibilityNodeInfo = parent.getChild(i) ?: continue
             try {
-                if (child.isVisibleToUser) {
-                    dumpNode(child, serializer, i, width, height)
+                if (compressed && isOmitted(child)) {
+                    dumpChildren(child, serializer, next, width, height, true)
+                } else {
+                    val index = next[0]++
+                    if (child.isVisibleToUser) {
+                        dumpNode(child, serializer, index, width, height, compressed)
+                    }
                 }
             } finally {
                 child.recycle()
             }
         }
-        serializer.endTag(NS, "node")
+    }
+
+    // A view the framework leaves out of a compressed tree: not important for accessibility.
+    // Virtual nodes are never judged: a provider builds them itself, often without the
+    // importance bit, while the framework counts any view with a provider as important. So a
+    // host with virtual children (Compose, ExploreByTouchHelper) is kept; an empty provider
+    // host is indistinguishable from a plain view and is left out. When the ids cannot be
+    // read the node is kept.
+    private fun isOmitted(node: AccessibilityNodeInfo): Boolean {
+        if (node.isImportantForAccessibility) return false
+        return try {
+            !isVirtual(node.sourceNodeId) && (0 until node.childCount).none { isVirtual(node.getChildId(it)) }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    // UNDEFINED_ITEM_ID marks a node with no source, such as a view detached before it was read.
+    private fun isVirtual(nodeId: Long): Boolean {
+        val virtualId: Int = AccessibilityNodeInfo.getVirtualDescendantId(nodeId)
+        return virtualId != HOST_VIEW_ID && virtualId != UNDEFINED_ITEM_ID
     }
 
     // Walks code points, not chars: a surrogate pair (emoji, rare CJK) is a legal XML
@@ -271,6 +319,9 @@ class UiHierarchy(private val uiAutomation: UiAutomation) {
         private const val NS: String = ""
         private const val FLAG_INCLUDE_NOT_IMPORTANT_VIEWS: Int = 2
         private const val FLAG_RETRIEVE_INTERACTIVE_WINDOWS: Int = 0x40
+        // AccessibilityNodeProvider.HOST_VIEW_ID: the virtual id part of a real view's node.
+        private const val HOST_VIEW_ID: Int = -1
+        private const val UNDEFINED_ITEM_ID: Int = Int.MAX_VALUE
         // AccessibilityWindowInfo.TYPE_MAGNIFICATION_OVERLAY, added in API 30 (minSdk is 29).
         private const val TYPE_MAGNIFICATION_OVERLAY: Int = 6
     }

@@ -10,6 +10,7 @@ are `YYMM.NNNN` (year-month + zero-padded `git rev-list --count HEAD`).
 - CLI: `--window active|all|app|ime|system|overlay` on `ui`, `tap`, `type` and `wait` (default `active`). `ui` prints a `windows` table and a `win` column; ambiguous `tap` / `type` candidates name their window; an agent without the feature is reported instead of being read as "all windows".
 
 ### Fixed
+- `/hierarchy` keeps the UiAutomation service flags fixed and applies `compressed` while walking, the way the framework does (unimportant views skipped, their children promoted). Switching `compressed` used to call `setServiceInfo`, which empties the node cache: alternating requests cost 122 ms instead of 37 ms for the active window and 202 ms instead of 41 ms for all windows (medians, Display settings, Android 17). Output is unchanged on every screen compared, except that an empty Compose host with no content is left out of compressed dumps.
 - CLI: stdout and stderr are UTF-8 whatever the pipe's encoding; on a Windows ANSI code page, device text such as the U+2011 in "Wi‑Fi" failed the command or reached the reader as mojibake.
 
 ## [2611.0025] - 2026-11-21
